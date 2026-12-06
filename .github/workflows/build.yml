@@ -1,0 +1,1413 @@
+=================================================
+FILE: .github/workflows/build.yml
+=================================================
+name: Build APK
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: 8.5
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PixelCam-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
+
+=================================================
+FILE: app/build.gradle.kts
+=================================================
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+}
+
+android {
+    namespace = "com.thambling.pixelcam"
+    compileSdk = 34
+
+    defaultConfig {
+        applicationId = "com.thambling.pixelcam"
+        minSdk = 29
+        targetSdk = 34
+        versionCode = 1
+        versionName = "1.0"
+    }
+    buildTypes {
+        release { isMinifyEnabled = false }
+    }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    kotlinOptions { jvmTarget = "17" }
+    buildFeatures { viewBinding = true }
+}
+
+dependencies {
+    val camerax = "1.3.4"
+    implementation("androidx.core:core-ktx:1.12.0")
+    implementation("androidx.appcompat:appcompat:1.6.1")
+    implementation("androidx.constraintlayout:constraintlayout:2.1.4")
+    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.7.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")
+    implementation("androidx.camera:camera-core:$camerax")
+    implementation("androidx.camera:camera-camera2:$camerax")
+    implementation("androidx.camera:camera-lifecycle:$camerax")
+    implementation("androidx.camera:camera-view:$camerax")
+    implementation("androidx.camera:camera-video:$camerax")
+    implementation("androidx.camera:camera-extensions:$camerax")
+    implementation("com.google.mlkit:segmentation-selfie:16.0.0-beta5")
+}
+
+=================================================
+FILE: app/src/main/AndroidManifest.xml
+=================================================
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-feature android:name="android.hardware.camera.any" android:required="true" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+
+    <application
+        android:allowBackup="true"
+        android:icon="@android:drawable/ic_menu_camera"
+        android:label="Pixel Cam"
+        android:theme="@style/Theme.PixelCam">
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:screenOrientation="portrait"
+            android:configChanges="orientation|screenSize|keyboardHidden">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
+
+=================================================
+FILE: app/src/main/java/com/thambling/pixelcam/MainActivity.kt
+=================================================
+package com.thambling.pixelcam
+
+import android.Manifest
+import android.animation.ValueAnimator
+import android.annotation.SuppressLint
+import android.content.ContentUris
+import android.content.ContentValues
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Color
+import android.graphics.Matrix
+import android.graphics.Typeface
+import android.net.Uri
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.provider.MediaStore
+import android.util.Size
+import android.view.GestureDetector
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
+import android.view.View
+import android.widget.SeekBar
+import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.camera.core.Camera
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
+import androidx.camera.core.ImageCapture
+import androidx.camera.core.ImageCaptureException
+import androidx.camera.core.ImageProxy
+import androidx.camera.core.Preview
+import androidx.camera.extensions.ExtensionMode
+import androidx.camera.extensions.ExtensionsManager
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.video.FallbackStrategy
+import androidx.camera.video.MediaStoreOutputOptions
+import androidx.camera.video.Quality
+import androidx.camera.video.QualitySelector
+import androidx.camera.video.Recorder
+import androidx.camera.video.Recording
+import androidx.camera.video.VideoCapture
+import androidx.camera.video.VideoRecordEvent
+import androidx.camera.view.PreviewView
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.lifecycleScope
+import com.thambling.pixelcam.databinding.ActivityMainBinding
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import kotlin.math.abs
+import kotlin.math.max
+
+class MainActivity : AppCompatActivity() {
+
+    enum class Mode { NIGHT, PORTRAIT, PHOTO, VIDEO }
+
+    private lateinit var b: ActivityMainBinding
+    private val handler = Handler(Looper.getMainLooper())
+    private val executor = Executors.newSingleThreadExecutor()
+
+    private var cameraProvider: ProcessCameraProvider? = null
+    private var extensionsManager: ExtensionsManager? = null
+    private var camera: Camera? = null
+    private var imageCapture: ImageCapture? = null
+    private var videoCapture: VideoCapture<Recorder>? = null
+    private var recording: Recording? = null
+
+    private var lensFacing = CameraSelector.LENS_FACING_BACK
+    private var mode = Mode.PHOTO
+    private var flashMode = 0 // 0 auto, 1 on, 2 off
+    private var timerSec = 0
+    private var hdrOn = false
+    private var busy = false
+    private var currentZoom = 1f
+    private var zoomAnim: ValueAnimator? = null
+    private var lastUri: Uri? = null
+
+    // portrait editor state
+    private var editFull: Bitmap? = null
+    private var editPrev: Bitmap? = null
+    private var editMask: PortraitProcessor.Mask? = null
+    private var blurJob: Job? = null
+
+    private val permLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+            if (granted(Manifest.permission.CAMERA)) startCamera()
+            else toast("Camera permission is needed")
+        }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        b = ActivityMainBinding.inflate(layoutInflater)
+        setContentView(b.root)
+        setupUi()
+        if (granted(Manifest.permission.CAMERA)) startCamera()
+        else permLauncher.launch(arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO))
+        loadLastThumb()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        handler.removeCallbacksAndMessages(null)
+        executor.shutdown()
+    }
+
+    // ---------------------------------------------------------------- UI
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun setupUi() {
+        b.previewView.implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+        b.previewView.scaleType = PreviewView.ScaleType.FILL_CENTER
+
+        b.btnFlash.setOnClickListener { flashMode = (flashMode + 1) % 3; updateFlash() }
+        b.btnTimer.setOnClickListener {
+            timerSec = when (timerSec) { 0 -> 3; 3 -> 10; else -> 0 }
+            b.btnTimer.text = if (timerSec == 0) "⏱ Off" else "⏱ ${timerSec}s"
+        }
+        b.btnHdr.setOnClickListener {
+            if (recording != null || busy) return@setOnClickListener
+            hdrOn = !hdrOn
+            b.btnHdr.text = if (hdrOn) "HDR On" else "HDR Off"
+            if (mode == Mode.PHOTO) bindCamera()
+        }
+
+        b.modeNight.setOnClickListener { setMode(Mode.NIGHT) }
+        b.modePortrait.setOnClickListener { setMode(Mode.PORTRAIT) }
+        b.modePhoto.setOnClickListener { setMode(Mode.PHOTO) }
+        b.modeVideo.setOnClickListener { setMode(Mode.VIDEO) }
+
+        b.zoom1.setOnClickListener { setZoom(1f) }
+        b.zoom2.setOnClickListener { setZoom(2f) }
+        b.zoom3.setOnClickListener { setZoom(3f) }
+
+        b.shutter.setOnClickListener { onShutter() }
+        b.flip.setOnClickListener { flipCamera() }
+        b.thumb.setOnClickListener { openLast() }
+
+        // pinch zoom + tap to focus + swipe between modes
+        val scale = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScale(d: ScaleGestureDetector): Boolean {
+                zoomAnim?.cancel()
+                val cam = camera ?: return true
+                val st = cam.cameraInfo.zoomState.value ?: return true
+                val z = (st.zoomRatio * d.scaleFactor).coerceIn(st.minZoomRatio, st.maxZoomRatio)
+                cam.cameraControl.setZoomRatio(z)
+                currentZoom = z
+                updateZoomUi(z)
+                return true
+            }
+        })
+        val gestures = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onSingleTapUp(e: MotionEvent): Boolean {
+                tapToFocus(e.x, e.y)
+                return true
+            }
+
+            override fun onFling(e1: MotionEvent?, e2: MotionEvent, vx: Float, vy: Float): Boolean {
+                if (e1 == null) return false
+                val dx = e2.x - e1.x
+                val dy = e2.y - e1.y
+                if (abs(dx) > 150 && abs(dx) > abs(dy) * 1.5f) {
+                    swipeMode(if (dx < 0) 1 else -1)
+                    return true
+                }
+                return false
+            }
+        })
+        b.previewView.setOnTouchListener { _, ev ->
+            scale.onTouchEvent(ev)
+            if (!scale.isInProgress) gestures.onTouchEvent(ev)
+            true
+        }
+
+        // portrait editor
+        b.blurSeek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                b.blurValue.text = "$p"
+                if (fromUser) renderPreview()
+            }
+            override fun onStartTrackingTouch(s: SeekBar?) {}
+            override fun onStopTrackingTouch(s: SeekBar?) {}
+        })
+        b.btnCancel.setOnClickListener { closeEditor() }
+        b.btnSave.setOnClickListener { saveEdited() }
+
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (b.editor.visibility == View.VISIBLE) closeEditor()
+                else {
+                    isEnabled = false
+                    onBackPressedDispatcher.onBackPressed()
+                }
+            }
+        })
+
+        updateModeUi()
+        updateFlash()
+        updateZoomUi(1f)
+    }
+
+    private fun updateModeUi() {
+        val items = listOf(
+            b.modeNight to Mode.NIGHT, b.modePortrait to Mode.PORTRAIT,
+            b.modePhoto to Mode.PHOTO, b.modeVideo to Mode.VIDEO
+        )
+        for ((v, m) in items) {
+            val sel = m == mode
+            v.setBackgroundResource(if (sel) R.drawable.bg_mode_sel else 0)
+            v.setTextColor(if (sel) Color.WHITE else 0xFFB0B3B8.toInt())
+            v.setTypeface(null, if (sel) Typeface.BOLD else Typeface.NORMAL)
+        }
+        b.shutter.setImageResource(if (mode == Mode.VIDEO) R.drawable.shutter_video else R.drawable.shutter_photo)
+    }
+
+    private fun updateFlash() {
+        b.btnFlash.text = when (flashMode) { 0 -> "⚡ Auto"; 1 -> "⚡ On"; else -> "⚡ Off" }
+        imageCapture?.flashMode = flashConst()
+        applyTorch()
+    }
+
+    private fun flashConst() = when (flashMode) {
+        0 -> ImageCapture.FLASH_MODE_AUTO
+        1 -> ImageCapture.FLASH_MODE_ON
+        else -> ImageCapture.FLASH_MODE_OFF
+    }
+
+    private fun applyTorch() {
+        camera?.cameraControl?.enableTorch(mode == Mode.VIDEO && flashMode == 1)
+    }
+
+    private fun updateZoomUi(z: Float) {
+        val btns = listOf(b.zoom1 to 1f, b.zoom2 to 2f, b.zoom3 to 3f)
+        val nearest = btns.minByOrNull { abs(it.second - z) }!!.first
+        for ((v, value) in btns) {
+            val sel = v === nearest
+            v.setBackgroundResource(if (sel) R.drawable.bg_zoom_sel else 0)
+            v.setTextColor(if (sel) Color.BLACK else Color.WHITE)
+            v.text = if (sel && abs(z - value) > 0.05f) String.format(Locale.US, "%.1fx", z)
+            else "${value.toInt()}x"
+        }
+    }
+
+    private fun setMode(m: Mode) {
+        if (recording != null || busy || m == mode) return
+        mode = m
+        updateModeUi()
+        bindCamera()
+    }
+
+    private fun swipeMode(dir: Int) {
+        val all = Mode.values()
+        val i = (mode.ordinal + dir).coerceIn(0, all.size - 1)
+        if (i != mode.ordinal) setMode(all[i])
+    }
+
+    // ---------------------------------------------------------------- camera
+
+    private fun startCamera() {
+        val future = ProcessCameraProvider.getInstance(this)
+        future.addListener({
+            cameraProvider = future.get()
+            try {
+                val extFuture = ExtensionsManager.getInstanceAsync(this, cameraProvider!!)
+                extFuture.addListener({
+                    extensionsManager = try { extFuture.get() } catch (e: Exception) { null }
+                    bindCamera()
+                }, ContextCompat.getMainExecutor(this))
+            } catch (e: Exception) {
+                bindCamera()
+            }
+        }, ContextCompat.getMainExecutor(this))
+    }
+
+    private fun bindCamera() {
+        val provider = cameraProvider ?: return
+        val base = CameraSelector.Builder().requireLensFacing(lensFacing).build()
+        val has = try { provider.hasCamera(base) } catch (e: Exception) { false }
+        if (!has) { toast("Camera not available"); return }
+
+        var selector = base
+        val extMode = when {
+            mode == Mode.NIGHT -> ExtensionMode.NIGHT
+            mode == Mode.PHOTO && hdrOn -> ExtensionMode.HDR
+            else -> ExtensionMode.NONE
+        }
+        if (extMode != ExtensionMode.NONE) {
+            val em = extensionsManager
+            if (em != null && em.isExtensionAvailable(base, extMode)) {
+                selector = em.getExtensionEnabledCameraSelector(base, extMode)
+            } else {
+                toast(
+                    if (extMode == ExtensionMode.NIGHT) "Night mode isn't supported on this phone, using normal photo"
+                    else "HDR isn't supported on this phone"
+                )
+            }
+        }
+        if (!tryBind(provider, selector) && selector !== base) tryBind(provider, base)
+        currentZoom = 1f
+        updateZoomUi(1f)
+        applyTorch()
+    }
+
+    private fun tryBind(provider: ProcessCameraProvider, selector: CameraSelector): Boolean {
+        val preview = Preview.Builder().build().also { it.setSurfaceProvider(b.previewView.surfaceProvider) }
+        provider.unbindAll()
+        return try {
+            camera = if (mode == Mode.VIDEO) {
+                val recorder = Recorder.Builder()
+                    .setQualitySelector(
+                        QualitySelector.from(Quality.FHD, FallbackStrategy.lowerQualityOrHigherThan(Quality.SD))
+                    ).build()
+                val vc = VideoCapture.withOutput(recorder)
+                videoCapture = vc
+                imageCapture = null
+                provider.bindToLifecycle(this, selector, preview, vc)
+            } else {
+                val ic = ImageCapture.Builder()
+                    .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+                    .setFlashMode(flashConst())
+                    .build()
+                imageCapture = ic
+                videoCapture = null
+                provider.bindToLifecycle(this, selector, preview, ic)
+            }
+            true
+        } catch (e: Exception) {
+            toast("Couldn't start camera: ${e.message}")
+            false
+        }
+    }
+
+    private fun flipCamera() {
+        if (recording != null || busy) return
+        lensFacing = if (lensFacing == CameraSelector.LENS_FACING_BACK)
+            CameraSelector.LENS_FACING_FRONT else CameraSelector.LENS_FACING_BACK
+        bindCamera()
+    }
+
+    private fun setZoom(target: Float) {
+        val cam = camera ?: return
+        val st = cam.cameraInfo.zoomState.value ?: return
+        val z = target.coerceIn(st.minZoomRatio, st.maxZoomRatio)
+        zoomAnim?.cancel()
+        zoomAnim = ValueAnimator.ofFloat(currentZoom, z).apply {
+            duration = 250
+            addUpdateListener {
+                val v = it.animatedValue as Float
+                cam.cameraControl.setZoomRatio(v)
+                currentZoom = v
+                updateZoomUi(v)
+            }
+            start()
+        }
+    }
+
+    private fun tapToFocus(x: Float, y: Float) {
+        val cam = camera ?: return
+        val point = b.previewView.meteringPointFactory.createPoint(x, y)
+        cam.cameraControl.startFocusAndMetering(
+            FocusMeteringAction.Builder(point).setAutoCancelDuration(3, TimeUnit.SECONDS).build()
+        )
+        val ring = b.focusRing
+        ring.x = x - ring.width.coerceAtLeast(1) / 2f
+        ring.y = y - ring.height.coerceAtLeast(1) / 2f
+        ring.animate().cancel()
+        ring.visibility = View.VISIBLE
+        ring.alpha = 1f
+        ring.scaleX = 1.4f
+        ring.scaleY = 1.4f
+        ring.animate().scaleX(1f).scaleY(1f).setDuration(200).withEndAction {
+            ring.animate().alpha(0f).setStartDelay(700).setDuration(200).withEndAction {
+                ring.visibility = View.GONE
+                ring.animate().setStartDelay(0)
+            }.start()
+        }.start()
+    }
+
+    // ---------------------------------------------------------------- capture
+
+    private fun onShutter() {
+        if (mode == Mode.VIDEO) { toggleRecording(); return }
+        if (busy) return
+        if (timerSec > 0) startCountdown(timerSec) { takePhoto() } else takePhoto()
+    }
+
+    private fun startCountdown(sec: Int, done: () -> Unit) {
+        busy = true
+        var left = sec
+        b.countdown.visibility = View.VISIBLE
+        val r = object : Runnable {
+            override fun run() {
+                if (left > 0) {
+                    b.countdown.text = "$left"
+                    left--
+                    handler.postDelayed(this, 1000)
+                } else {
+                    b.countdown.visibility = View.GONE
+                    done()
+                }
+            }
+        }
+        handler.post(r)
+    }
+
+    private fun flashScreen() {
+        b.shutterFlash.alpha = 0.7f
+        b.shutterFlash.animate().alpha(0f).setDuration(180).start()
+    }
+
+    private fun takePhoto() {
+        val ic = imageCapture ?: run { busy = false; return }
+        busy = true
+        flashScreen()
+        if (mode == Mode.PORTRAIT) {
+            ic.takePicture(executor, object : ImageCapture.OnImageCapturedCallback() {
+                override fun onCaptureSuccess(image: ImageProxy) {
+                    val rot = image.imageInfo.rotationDegrees
+                    val buf = image.planes[0].buffer
+                    val bytes = ByteArray(buf.remaining())
+                    buf.get(bytes)
+                    image.close()
+                    var bmp = decodeSampled(bytes, 2600)
+                    if (bmp != null && rot != 0) {
+                        val m = Matrix().apply { postRotate(rot.toFloat()) }
+                        bmp = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+                    }
+                    runOnUiThread {
+                        if (bmp != null) openPortraitEditor(bmp)
+                        else { busy = false; toast("Capture failed") }
+                    }
+                }
+
+                override fun onError(exception: ImageCaptureException) {
+                    runOnUiThread { busy = false; toast("Capture failed") }
+                }
+            })
+        } else {
+            val cv = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, "IMG_${stamp()}.jpg")
+                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/PixelCam")
+            }
+            val opts = ImageCapture.OutputFileOptions
+                .Builder(contentResolver, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv).build()
+            ic.takePicture(opts, ContextCompat.getMainExecutor(this),
+                object : ImageCapture.OnImageSavedCallback {
+                    override fun onImageSaved(r: ImageCapture.OutputFileResults) {
+                        busy = false
+                        r.savedUri?.let { setThumb(it) }
+                    }
+
+                    override fun onError(e: ImageCaptureException) {
+                        busy = false
+                        toast("Couldn't save photo")
+                    }
+                })
+        }
+    }
+
+    private fun decodeSampled(bytes: ByteArray, maxSide: Int): Bitmap? {
+        val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, o)
+        var sample = 1
+        while (max(o.outWidth, o.outHeight) / sample > maxSide) sample *= 2
+        val o2 = BitmapFactory.Options().apply { inSampleSize = sample }
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, o2)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun toggleRecording() {
+        val vc = videoCapture ?: return
+        val cur = recording
+        if (cur != null) { cur.stop(); return }
+        val cv = ContentValues().apply {
+            put(MediaStore.Video.Media.DISPLAY_NAME, "VID_${stamp()}.mp4")
+            put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+            put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/PixelCam")
+        }
+        val out = MediaStoreOutputOptions
+            .Builder(contentResolver, MediaStore.Video.Media.EXTERNAL_CONTENT_URI)
+            .setContentValues(cv).build()
+        var pending = vc.output.prepareRecording(this, out)
+        if (granted(Manifest.permission.RECORD_AUDIO)) pending = pending.withAudioEnabled()
+        recording = pending.start(ContextCompat.getMainExecutor(this)) { ev ->
+            when (ev) {
+                is VideoRecordEvent.Start -> {
+                    b.shutter.setImageResource(R.drawable.shutter_recording)
+                    b.recTime.text = "● 00:00"
+                    b.recTime.visibility = View.VISIBLE
+                }
+                is VideoRecordEvent.Status -> {
+                    val s = ev.recordingStats.recordedDurationNanos / 1_000_000_000L
+                    b.recTime.text = String.format(Locale.US, "● %02d:%02d", s / 60, s % 60)
+                }
+                is VideoRecordEvent.Finalize -> {
+                    recording = null
+                    b.recTime.visibility = View.GONE
+                    b.shutter.setImageResource(R.drawable.shutter_video)
+                    if (!ev.hasError()) setThumb(ev.outputResults.outputUri)
+                    else toast("Video error")
+                }
+                else -> {}
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- portrait editor
+
+    private fun openPortraitEditor(bmp: Bitmap) {
+        val full = PortraitProcessor.scaleTo(bmp, 2400)
+        val prev = PortraitProcessor.scaleTo(full, 900)
+        editFull = full
+        editPrev = prev
+        editMask = null
+        b.editImage.setImageBitmap(prev)
+        b.blurSeek.progress = 60
+        b.blurSeek.isEnabled = false
+        b.editProgress.visibility = View.VISIBLE
+        b.editor.visibility = View.VISIBLE
+        PortraitProcessor.segment(prev) { mask ->
+            b.editProgress.visibility = View.GONE
+            if (mask == null || mask.coverage() < 0.01f) {
+                toast("No person found. Portrait blur works on people.")
+            } else {
+                editMask = mask
+                b.blurSeek.isEnabled = true
+                renderPreview()
+            }
+        }
+    }
+
+    private fun renderPreview() {
+        val prev = editPrev ?: return
+        val mask = editMask ?: return
+        blurJob?.cancel()
+        blurJob = lifecycleScope.launch {
+            delay(30)
+            val s = b.blurSeek.progress
+            val out = withContext(Dispatchers.Default) { PortraitProcessor.render(prev, mask, s) }
+            b.editImage.setImageBitmap(out)
+        }
+    }
+
+    private fun saveEdited() {
+        val full = editFull ?: return
+        val mask = editMask
+        val s = b.blurSeek.progress
+        b.editProgress.visibility = View.VISIBLE
+        lifecycleScope.launch {
+            val uri = withContext(Dispatchers.Default) {
+                val res = if (mask != null) PortraitProcessor.render(full, mask, s) else full
+                saveBitmap(res)
+            }
+            b.editProgress.visibility = View.GONE
+            closeEditor()
+            if (uri != null) { setThumb(uri); toast("Saved") } else toast("Couldn't save")
+        }
+    }
+
+    private fun saveBitmap(bmp: Bitmap): Uri? {
+        val cv = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, "PORTRAIT_${stamp()}.jpg")
+            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+            put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/PixelCam")
+        }
+        val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv) ?: return null
+        contentResolver.openOutputStream(uri)?.use { bmp.compress(Bitmap.CompressFormat.JPEG, 95, it) }
+        return uri
+    }
+
+    private fun closeEditor() {
+        blurJob?.cancel()
+        b.editor.visibility = View.GONE
+        b.editImage.setImageDrawable(null)
+        editFull = null
+        editPrev = null
+        editMask = null
+        busy = false
+    }
+
+    // ---------------------------------------------------------------- misc
+
+    private fun setThumb(uri: Uri) {
+        lastUri = uri
+        lifecycleScope.launch {
+            val bmp = withContext(Dispatchers.IO) {
+                try { contentResolver.loadThumbnail(uri, Size(240, 240), null) } catch (e: Exception) { null }
+            }
+            if (bmp != null) b.thumb.setImageBitmap(bmp)
+        }
+    }
+
+    private fun loadLastThumb() {
+        lifecycleScope.launch {
+            val uri = withContext(Dispatchers.IO) {
+                try {
+                    contentResolver.query(
+                        MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                        arrayOf(MediaStore.Images.Media._ID), null, null,
+                        "${MediaStore.Images.Media.DATE_ADDED} DESC"
+                    )?.use { c ->
+                        if (c.moveToFirst())
+                            ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, c.getLong(0))
+                        else null
+                    }
+                } catch (e: Exception) { null }
+            }
+            if (uri != null) setThumb(uri)
+        }
+    }
+
+    private fun openLast() {
+        val uri = lastUri ?: return toast("No photos yet")
+        try {
+            startActivity(
+                Intent(Intent.ACTION_VIEW)
+                    .setDataAndType(uri, contentResolver.getType(uri) ?: "image/*")
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            )
+        } catch (e: Exception) { toast("No gallery app found") }
+    }
+
+    private fun granted(p: String) =
+        ContextCompat.checkSelfPermission(this, p) == PackageManager.PERMISSION_GRANTED
+
+    private fun stamp() = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+
+    private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
+}
+
+=================================================
+FILE: app/src/main/java/com/thambling/pixelcam/PortraitProcessor.kt
+=================================================
+package com.thambling.pixelcam
+
+import android.graphics.Bitmap
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.segmentation.Segmentation
+import com.google.mlkit.vision.segmentation.selfie.SelfieSegmenterOptions
+import kotlin.math.max
+
+/** Software "portrait mode": ML Kit person mask + adjustable background blur. */
+object PortraitProcessor {
+
+    class Mask(val w: Int, val h: Int, val data: FloatArray) {
+        fun coverage(): Float {
+            var n = 0
+            for (v in data) if (v > 0.5f) n++
+            return n.toFloat() / data.size
+        }
+    }
+
+    private val segmenter by lazy {
+        Segmentation.getClient(
+            SelfieSegmenterOptions.Builder()
+                .setDetectorMode(SelfieSegmenterOptions.SINGLE_IMAGE_MODE)
+                .build()
+        )
+    }
+
+    fun scaleTo(src: Bitmap, maxSide: Int): Bitmap {
+        val m = max(src.width, src.height)
+        if (m <= maxSide) return src
+        val s = maxSide.toFloat() / m
+        return Bitmap.createScaledBitmap(src, (src.width * s).toInt(), (src.height * s).toInt(), true)
+    }
+
+    /** Mask has the same size as [src]. Callback runs on the main thread. */
+    fun segment(src: Bitmap, cb: (Mask?) -> Unit) {
+        segmenter.process(InputImage.fromBitmap(src, 0))
+            .addOnSuccessListener { res ->
+                val w = res.width
+                val h = res.height
+                val buf = res.buffer
+                buf.rewind()
+                val arr = FloatArray(w * h)
+                for (i in arr.indices) arr[i] = buf.float
+                cb(Mask(w, h, arr))
+            }
+            .addOnFailureListener { cb(null) }
+    }
+
+    /** strength 0..100 */
+    fun render(src: Bitmap, mask: Mask, strength: Int): Bitmap {
+        if (strength <= 0) return src
+        val w = src.width
+        val h = src.height
+        val sharp = IntArray(w * h)
+        src.getPixels(sharp, 0, w, 0, 0, w, h)
+        val blurred = sharp.copyOf()
+        val r = (strength / 100f * max(w, h) * 0.018f).toInt()
+        if (r >= 1) repeat(2) { boxBlur(blurred, w, h, r) }
+
+        val out = IntArray(w * h)
+        val mw = mask.w
+        val mh = mask.h
+        val md = mask.data
+        for (y in 0 until h) {
+            val fy = if (h > 1) y * (mh - 1f) / (h - 1) else 0f
+            val y0 = fy.toInt()
+            val y1 = minOf(y0 + 1, mh - 1)
+            val ty = fy - y0
+            for (x in 0 until w) {
+                val fx = if (w > 1) x * (mw - 1f) / (w - 1) else 0f
+                val x0 = fx.toInt()
+                val x1 = minOf(x0 + 1, mw - 1)
+                val tx = fx - x0
+                val top = md[y0 * mw + x0] * (1 - tx) + md[y0 * mw + x1] * tx
+                val bot = md[y1 * mw + x0] * (1 - tx) + md[y1 * mw + x1] * tx
+                val a = smooth(top * (1 - ty) + bot * ty)
+                val i = y * w + x
+                val s = sharp[i]
+                val bl = blurred[i]
+                val rr = (((s shr 16) and 255) * a + ((bl shr 16) and 255) * (1 - a)).toInt()
+                val gg = (((s shr 8) and 255) * a + ((bl shr 8) and 255) * (1 - a)).toInt()
+                val bb = ((s and 255) * a + (bl and 255) * (1 - a)).toInt()
+                out[i] = (255 shl 24) or (rr shl 16) or (gg shl 8) or bb
+            }
+        }
+        val res = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        res.setPixels(out, 0, w, 0, 0, w, h)
+        return res
+    }
+
+    private fun smooth(m: Float): Float {
+        val t = ((m - 0.3f) / 0.4f).coerceIn(0f, 1f)
+        return t * t * (3 - 2 * t)
+    }
+
+    private fun boxBlur(px: IntArray, w: Int, h: Int, r: Int) {
+        val tmp = IntArray(w * h)
+        blurH(px, tmp, w, h, r)
+        blurV(tmp, px, w, h, r)
+    }
+
+    private fun blurH(src: IntArray, dst: IntArray, w: Int, h: Int, r: Int) {
+        val div = 2 * r + 1
+        for (y in 0 until h) {
+            val row = y * w
+            var sr = 0
+            var sg = 0
+            var sb = 0
+            for (i in -r..r) {
+                val c = src[row + i.coerceIn(0, w - 1)]
+                sr += (c shr 16) and 255
+                sg += (c shr 8) and 255
+                sb += c and 255
+            }
+            for (x in 0 until w) {
+                dst[row + x] = (255 shl 24) or ((sr / div) shl 16) or ((sg / div) shl 8) or (sb / div)
+                val add = src[row + minOf(x + r + 1, w - 1)]
+                val rem = src[row + maxOf(x - r, 0)]
+                sr += ((add shr 16) and 255) - ((rem shr 16) and 255)
+                sg += ((add shr 8) and 255) - ((rem shr 8) and 255)
+                sb += (add and 255) - (rem and 255)
+            }
+        }
+    }
+
+    private fun blurV(src: IntArray, dst: IntArray, w: Int, h: Int, r: Int) {
+        val div = 2 * r + 1
+        for (x in 0 until w) {
+            var sr = 0
+            var sg = 0
+            var sb = 0
+            for (i in -r..r) {
+                val c = src[i.coerceIn(0, h - 1) * w + x]
+                sr += (c shr 16) and 255
+                sg += (c shr 8) and 255
+                sb += c and 255
+            }
+            for (y in 0 until h) {
+                dst[y * w + x] = (255 shl 24) or ((sr / div) shl 16) or ((sg / div) shl 8) or (sb / div)
+                val add = src[minOf(y + r + 1, h - 1) * w + x]
+                val rem = src[maxOf(y - r, 0) * w + x]
+                sr += ((add shr 16) and 255) - ((rem shr 16) and 255)
+                sg += ((add shr 8) and 255) - ((rem shr 8) and 255)
+                sb += (add and 255) - (rem and 255)
+            }
+        }
+    }
+}
+
+=================================================
+FILE: app/src/main/res/drawable/bg_btn.xml
+=================================================
+<?xml version="1.0" encoding="utf-8"?>
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <solid android:color="#FF3C4043" />
+    <corners android:radius="24dp" />
+</shape>
+
+=================================================
+FILE: app/src/main/res/drawable/bg_btn_primary.xml
+=================================================
+<?xml version="1.0" encoding="utf-8"?>
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <solid android:color="#FF8AB4F8" />
+    <corners android:radius="24dp" />
+</shape>
+
+=================================================
+FILE: app/src/main/res/drawable/bg_flip.xml
+=================================================
+<?xml version="1.0" encoding="utf-8"?>
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="oval">
+    <solid android:color="#33FFFFFF" />
+</shape>
+
+=================================================
+FILE: app/src/main/res/drawable/bg_focus.xml
+=================================================
+<?xml version="1.0" encoding="utf-8"?>
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="oval">
+    <stroke android:width="2dp" android:color="#FFFFFF" />
+</shape>
+
+=================================================
+FILE: app/src/main/res/drawable/bg_mode_sel.xml
+=================================================
+<?xml version="1.0" encoding="utf-8"?>
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <solid android:color="#FF3C4043" />
+    <corners android:radius="20dp" />
+</shape>
+
+=================================================
+FILE: app/src/main/res/drawable/bg_pill.xml
+=================================================
+<?xml version="1.0" encoding="utf-8"?>
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <solid android:color="#80000000" />
+    <corners android:radius="30dp" />
+</shape>
+
+=================================================
+FILE: app/src/main/res/drawable/bg_preview.xml
+=================================================
+<?xml version="1.0" encoding="utf-8"?>
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <solid android:color="#111111" />
+    <corners android:radius="26dp" />
+</shape>
+
+=================================================
+FILE: app/src/main/res/drawable/bg_thumb.xml
+=================================================
+<?xml version="1.0" encoding="utf-8"?>
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="oval">
+    <solid android:color="#FF2A2A2A" />
+    <stroke android:width="2dp" android:color="#FFFFFF" />
+</shape>
+
+=================================================
+FILE: app/src/main/res/drawable/bg_zoom_sel.xml
+=================================================
+<?xml version="1.0" encoding="utf-8"?>
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="oval">
+    <solid android:color="#FFFFFF" />
+</shape>
+
+=================================================
+FILE: app/src/main/res/drawable/ic_flip.xml
+=================================================
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp"
+    android:viewportWidth="24" android:viewportHeight="24">
+    <path android:fillColor="#FFFFFF"
+        android:pathData="M19,8l-4,4h3c0,3.31 -2.69,6 -6,6 -1.01,0 -1.97,-0.25 -2.8,-0.7l-1.46,1.46C8.97,19.54 10.43,20 12,20c4.42,0 8,-3.58 8,-8h3L19,8zM6,12c0,-3.31 2.69,-6 6,-6 1.01,0 1.97,0.25 2.8,0.7l1.46,-1.46C15.03,4.46 13.57,4 12,4c-4.42,0 -8,3.58 -8,8H1l4,4 4,-4H6z" />
+</vector>
+
+=================================================
+FILE: app/src/main/res/drawable/shutter_photo.xml
+=================================================
+<?xml version="1.0" encoding="utf-8"?>
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <shape android:shape="oval">
+            <stroke android:width="4dp" android:color="#FFFFFF" />
+        </shape>
+    </item>
+    <item android:left="9dp" android:top="9dp" android:right="9dp" android:bottom="9dp">
+        <shape android:shape="oval">
+            <solid android:color="#FFFFFF" />
+        </shape>
+    </item>
+</layer-list>
+
+=================================================
+FILE: app/src/main/res/drawable/shutter_recording.xml
+=================================================
+<?xml version="1.0" encoding="utf-8"?>
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <shape android:shape="oval">
+            <stroke android:width="4dp" android:color="#FFFFFF" />
+        </shape>
+    </item>
+    <item android:left="26dp" android:top="26dp" android:right="26dp" android:bottom="26dp">
+        <shape android:shape="rectangle">
+            <solid android:color="#EA4335" />
+            <corners android:radius="6dp" />
+        </shape>
+    </item>
+</layer-list>
+
+=================================================
+FILE: app/src/main/res/drawable/shutter_video.xml
+=================================================
+<?xml version="1.0" encoding="utf-8"?>
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <shape android:shape="oval">
+            <stroke android:width="4dp" android:color="#FFFFFF" />
+        </shape>
+    </item>
+    <item android:left="9dp" android:top="9dp" android:right="9dp" android:bottom="9dp">
+        <shape android:shape="oval">
+            <solid android:color="#EA4335" />
+        </shape>
+    </item>
+</layer-list>
+
+=================================================
+FILE: app/src/main/res/layout/activity_main.xml
+=================================================
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="#000000"
+    android:fitsSystemWindows="true">
+
+    <androidx.constraintlayout.widget.ConstraintLayout
+        android:layout_width="match_parent"
+        android:layout_height="match_parent">
+
+        <LinearLayout
+            android:id="@+id/topBar"
+            android:layout_width="0dp"
+            android:layout_height="52dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingHorizontal="12dp"
+            app:layout_constraintEnd_toEndOf="parent"
+            app:layout_constraintStart_toStartOf="parent"
+            app:layout_constraintTop_toTopOf="parent">
+
+            <TextView
+                android:id="@+id/btnFlash"
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="1"
+                android:gravity="center"
+                android:text="⚡ Auto"
+                android:textColor="#FFFFFF"
+                android:textSize="14sp" />
+
+            <TextView
+                android:id="@+id/btnTimer"
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="1"
+                android:gravity="center"
+                android:text="⏱ Off"
+                android:textColor="#FFFFFF"
+                android:textSize="14sp" />
+
+            <TextView
+                android:id="@+id/btnHdr"
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="1"
+                android:gravity="center"
+                android:text="HDR Off"
+                android:textColor="#FFFFFF"
+                android:textSize="14sp" />
+        </LinearLayout>
+
+        <FrameLayout
+            android:id="@+id/previewBox"
+            android:layout_width="0dp"
+            android:layout_height="0dp"
+            android:layout_marginHorizontal="8dp"
+            android:background="@drawable/bg_preview"
+            android:clipToOutline="true"
+            app:layout_constraintDimensionRatio="3:4"
+            app:layout_constraintEnd_toEndOf="parent"
+            app:layout_constraintStart_toStartOf="parent"
+            app:layout_constraintTop_toBottomOf="@id/topBar">
+
+            <androidx.camera.view.PreviewView
+                android:id="@+id/previewView"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent" />
+
+            <View
+                android:id="@+id/focusRing"
+                android:layout_width="72dp"
+                android:layout_height="72dp"
+                android:background="@drawable/bg_focus"
+                android:visibility="gone" />
+
+            <TextView
+                android:id="@+id/countdown"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_gravity="center"
+                android:textColor="#FFFFFF"
+                android:textSize="96sp"
+                android:visibility="gone" />
+
+            <TextView
+                android:id="@+id/recTime"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_gravity="top|center_horizontal"
+                android:layout_marginTop="12dp"
+                android:background="@drawable/bg_pill"
+                android:paddingHorizontal="14dp"
+                android:paddingVertical="4dp"
+                android:text="● 00:00"
+                android:textColor="#FF6B6B"
+                android:textSize="14sp"
+                android:visibility="gone" />
+
+            <LinearLayout
+                android:id="@+id/zoomPill"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_gravity="bottom|center_horizontal"
+                android:layout_marginBottom="14dp"
+                android:background="@drawable/bg_pill"
+                android:orientation="horizontal"
+                android:padding="4dp">
+
+                <TextView
+                    android:id="@+id/zoom1"
+                    android:layout_width="42dp"
+                    android:layout_height="42dp"
+                    android:gravity="center"
+                    android:text="1x"
+                    android:textColor="#FFFFFF"
+                    android:textSize="13sp" />
+
+                <TextView
+                    android:id="@+id/zoom2"
+                    android:layout_width="42dp"
+                    android:layout_height="42dp"
+                    android:gravity="center"
+                    android:text="2x"
+                    android:textColor="#FFFFFF"
+                    android:textSize="13sp" />
+
+                <TextView
+                    android:id="@+id/zoom3"
+                    android:layout_width="42dp"
+                    android:layout_height="42dp"
+                    android:gravity="center"
+                    android:text="3x"
+                    android:textColor="#FFFFFF"
+                    android:textSize="13sp" />
+            </LinearLayout>
+
+            <View
+                android:id="@+id/shutterFlash"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:alpha="0"
+                android:background="#FFFFFF" />
+        </FrameLayout>
+
+        <LinearLayout
+            android:id="@+id/modeRow"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:gravity="center"
+            android:orientation="horizontal"
+            app:layout_constraintEnd_toEndOf="parent"
+            app:layout_constraintStart_toStartOf="parent"
+            app:layout_constraintTop_toBottomOf="@id/previewBox">
+
+            <TextView
+                android:id="@+id/modeNight"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginHorizontal="2dp"
+                android:paddingHorizontal="14dp"
+                android:paddingVertical="7dp"
+                android:text="Night"
+                android:textSize="14sp" />
+
+            <TextView
+                android:id="@+id/modePortrait"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginHorizontal="2dp"
+                android:paddingHorizontal="14dp"
+                android:paddingVertical="7dp"
+                android:text="Portrait"
+                android:textSize="14sp" />
+
+            <TextView
+                android:id="@+id/modePhoto"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginHorizontal="2dp"
+                android:paddingHorizontal="14dp"
+                android:paddingVertical="7dp"
+                android:text="Camera"
+                android:textSize="14sp" />
+
+            <TextView
+                android:id="@+id/modeVideo"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginHorizontal="2dp"
+                android:paddingHorizontal="14dp"
+                android:paddingVertical="7dp"
+                android:text="Video"
+                android:textSize="14sp" />
+        </LinearLayout>
+
+        <FrameLayout
+            android:id="@+id/controls"
+            android:layout_width="0dp"
+            android:layout_height="0dp"
+            app:layout_constraintBottom_toBottomOf="parent"
+            app:layout_constraintEnd_toEndOf="parent"
+            app:layout_constraintStart_toStartOf="parent"
+            app:layout_constraintTop_toBottomOf="@id/modeRow">
+
+            <ImageView
+                android:id="@+id/thumb"
+                android:layout_width="54dp"
+                android:layout_height="54dp"
+                android:layout_gravity="center_vertical|start"
+                android:layout_marginStart="40dp"
+                android:background="@drawable/bg_thumb"
+                android:clipToOutline="true"
+                android:scaleType="centerCrop" />
+
+            <ImageView
+                android:id="@+id/shutter"
+                android:layout_width="84dp"
+                android:layout_height="84dp"
+                android:layout_gravity="center"
+                android:scaleType="fitXY"
+                android:src="@drawable/shutter_photo" />
+
+            <ImageView
+                android:id="@+id/flip"
+                android:layout_width="54dp"
+                android:layout_height="54dp"
+                android:layout_gravity="center_vertical|end"
+                android:layout_marginEnd="40dp"
+                android:background="@drawable/bg_flip"
+                android:padding="14dp"
+                android:src="@drawable/ic_flip" />
+        </FrameLayout>
+    </androidx.constraintlayout.widget.ConstraintLayout>
+
+    <FrameLayout
+        android:id="@+id/editor"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="#000000"
+        android:clickable="true"
+        android:focusable="true"
+        android:visibility="gone">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:orientation="vertical">
+
+            <ImageView
+                android:id="@+id/editImage"
+                android:layout_width="match_parent"
+                android:layout_height="0dp"
+                android:layout_weight="1"
+                android:scaleType="fitCenter" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:padding="20dp">
+
+                <TextView
+                    android:id="@+id/blurValue"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="60"
+                    android:textColor="#FFFFFF"
+                    android:textSize="14sp" />
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="Background blur"
+                    android:textColor="#B0B3B8"
+                    android:textSize="12sp" />
+
+                <SeekBar
+                    android:id="@+id/blurSeek"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:max="100"
+                    android:progress="60" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="16dp"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:id="@+id/btnCancel"
+                        android:layout_width="0dp"
+                        android:layout_height="48dp"
+                        android:layout_marginEnd="8dp"
+                        android:layout_weight="1"
+                        android:background="@drawable/bg_btn"
+                        android:gravity="center"
+                        android:text="Cancel"
+                        android:textColor="#FFFFFF"
+                        android:textSize="15sp" />
+
+                    <TextView
+                        android:id="@+id/btnSave"
+                        android:layout_width="0dp"
+                        android:layout_height="48dp"
+                        android:layout_marginStart="8dp"
+                        android:layout_weight="1"
+                        android:background="@drawable/bg_btn_primary"
+                        android:gravity="center"
+                        android:text="Save"
+                        android:textColor="#000000"
+                        android:textSize="15sp" />
+                </LinearLayout>
+            </LinearLayout>
+        </LinearLayout>
+
+        <ProgressBar
+            android:id="@+id/editProgress"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="center"
+            android:visibility="gone" />
+    </FrameLayout>
+</FrameLayout>
+
+=================================================
+FILE: app/src/main/res/values/themes.xml
+=================================================
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.PixelCam" parent="Theme.AppCompat.NoActionBar">
+        <item name="android:statusBarColor">#000000</item>
+        <item name="android:navigationBarColor">#000000</item>
+        <item name="android:windowBackground">#000000</item>
+    </style>
+</resources>
+
+=================================================
+FILE: build.gradle.kts
+=================================================
+plugins {
+    id("com.android.application") version "8.2.2" apply false
+    id("org.jetbrains.kotlin.android") version "1.9.22" apply false
+}
+
+=================================================
+FILE: gradle.properties
+=================================================
+org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+android.useAndroidX=true
+android.nonTransitiveRClass=true
+kotlin.code.style=official
+
+=================================================
+FILE: settings.gradle.kts
+=================================================
+pluginManagement {
+    repositories { google(); mavenCentral(); gradlePluginPortal() }
+}
+dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+    repositories { google(); mavenCentral() }
+}
+rootProject.name = "PixelCam"
+include(":app")
+
